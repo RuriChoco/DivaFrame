@@ -1,9 +1,8 @@
-// DivaModLoader calls PreInit before the game creates its DXVK device.
-// Single translation unit. See the Makefile for build flags.
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
 #include <d3d11.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <wchar.h>
 #include "Performance.h"
@@ -11,11 +10,90 @@
 extern IMAGE_DOS_HEADER __ImageBase;
 static WCHAR logPath[32768];
 static BYTE *game;
-static BYTE *lastRenderer;
 static LONG sceneFilter;
-static BOOL limitScene, nativeMenus;
+static BOOL limitScene;
+
+typedef struct { LONG width, height; } Resolution;
+static const Resolution native = {0, 0}, low = {1024, 576};
+static Resolution menuSize, customizationSize, gameplaySize;
+static BOOL invalidMenu, invalidCustomization, invalidGameplay;
+
+static BOOL sameSize(Resolution a, Resolution b)
+{
+    return a.width == b.width && a.height == b.height;
+}
+
+static BOOL parseSize(const WCHAR *text, Resolution *out)
+{
+    if (!_wcsicmp(text, L"native")) {
+        *out = native;
+        return TRUE;
+    }
+    WCHAR *end;
+    if (*text < L'0' || *text > L'9')
+        return FALSE;
+    LONG w = wcstol(text, &end, 10);
+    if ((*end != L'x' && *end != L'X') || end[1] < L'0' || end[1] > L'9')
+        return FALSE;
+    LONG h = wcstol(end + 1, &end, 10);
+    if (*end || w < 960 || w > 16384 || h < 540 || h > 16384 || w * 9 != h * 16)
+        return FALSE;
+    *out = (Resolution){w, h};
+    return TRUE;
+}
+
+static BOOL readSize(const WCHAR *ini, const WCHAR *key, Resolution *out)
+{
+    WCHAR text[32];
+    DWORD length = GetPrivateProfileStringW(L"Resolution", key, L"", text, ARRAYSIZE(text), ini);
+    return !length || (length < ARRAYSIZE(text) - 1 && parseSize(text, out));
+}
+
+static void readResolutions(const WCHAR *ini)
+{
+    // Old INIs used a single flag for native menus and a fixed gameplay size.
+    menuSize = GetPrivateProfileIntW(L"Graphics", L"NativeMenus", 0, ini) ? native : low;
+    gameplaySize = low;
+    invalidMenu = !readSize(ini, L"MenuResolution", &menuSize);
+    customizationSize = menuSize;
+    invalidCustomization = !readSize(ini, L"CustomizationResolution", &customizationSize);
+    invalidGameplay = !readSize(ini, L"GameplayResolution", &gameplaySize);
+}
+
+static BOOL allSizesEqual(Resolution size)
+{
+    return sameSize(menuSize, size) && sameSize(customizationSize, size) && sameSize(gameplaySize, size);
+}
 
 enum { FILTER_LINEAR = 1, FILTER_SHARPEN4 = 3, FILTER_CONE4 = 4, FILTER_CONE2 = 5 };
+
+// Only the fields used by this plugin are named. The offsets are specific
+// to the executable checked by supportedBuild().
+typedef struct {
+    BYTE reserved0[8];
+    LONG supersampling;
+    BYTE reserved1[0x1c - 0x0c];
+    LONG reduced, preset, alternateMode;
+    BYTE reserved2[0xfc0 - 0x28];
+    LONG baseWidth, baseHeight, targetWidth, targetHeight;
+    LONG width[5], height[5], allocatedWidth[5], allocatedHeight[5];
+    BYTE reserved3[0x1180 - 0x1020];
+    LONG screenWidth, screenHeight;
+    BYTE reserved4[0x18e0 - 0x1188];
+    LONG filter;
+} Renderer;
+_Static_assert(offsetof(Renderer, reduced) == 0x1c, "renderer mode");
+_Static_assert(offsetof(Renderer, width) == 0xfd0, "viewport");
+_Static_assert(offsetof(Renderer, allocatedHeight) == 0x100c, "allocation");
+_Static_assert(offsetof(Renderer, screenWidth) == 0x1180, "display");
+_Static_assert(offsetof(Renderer, filter) == 0x18e0, "upscale filter");
+
+typedef struct {
+    int state;
+    BYTE reserved[0x1c - sizeof(int)];
+    int substate;
+} GameState;
+static Renderer *lastRenderer;
 
 // FNV-1a fingerprints identify the expected renderer instructions without
 // bundling fragments of the executable. Used only for version detection.
@@ -50,24 +128,57 @@ static BOOL supportedBuild(const BYTE *image)
 
 // The game has separate storage for the allocated targets and the active
 // viewport. Use its non-allocating update path only on the recognized build.
-typedef void (*SetViewport)(BYTE *renderer, BYTE allocate, int preset);
+typedef void (*SetViewport)(Renderer *renderer, BYTE allocate, int preset);
 static SetViewport setViewport;
-static const volatile int *gameState;
-static BOOL menuActive;
+static const volatile GameState *gameState;
+static int lastState, lastSubstate;
+static BOOL switchingBlocked;
+static Resolution customViewport;
 
-static BOOL supportsMenus(const BYTE *image)
+static BOOL supportsSwitching(const BYTE *image)
 {
     return fingerprint(image + 0x2c4810, 8) == 0xd285803a &&
+           fingerprint(image + 0x2c4830, 8) == 0x3a17b542 &&
            fingerprint(image + 0x4a2010, 0x2e6) == 0x734fba48 &&
            fingerprint(image + 0x25b9d4, 24) == 0x726ba09b &&
            !memcmp(image + 0xc8df08, "CUSTOMIZE", sizeof("CUSTOMIZE"));
 }
 
-static BOOL isMenu(int state)
+// PV selection and its Customization screen share the same state. Query the
+// registered CustomizeSelectorTask without constructing it or following its
+// preview pointer, which can outlive the visible screen.
+static BOOL supportsSelector(const BYTE *image)
 {
-    // CS menu, customization, main menu, song selection and T-shirt editor.
-    // Rhythm gameplay (2), loading and unknown states use the smaller viewport.
-    return state == 6 || state == 7 || state == 9 || state == 10 || state == 11;
+    return fingerprint(image + 0x687bc4, 57) == 0xe2138f01 &&
+           fingerprint(image + 0x687cb0, 21) == 0x3b1b6744 &&
+           fingerprint(image + 0x2c9960, 39) == 0x3e7ef658 &&
+           fingerprint(image + 0x2c9a00, 39) == 0x0842e4cf &&
+           !memcmp(image + 0xcc4548, "CustomizeSel", sizeof("CustomizeSel"));
+}
+
+static BOOL selectorActive(void)
+{
+    typedef BYTE (*TaskActive)(const void *);
+    TaskActive active = (TaskActive)(game + 0x2c9960);
+    return *(void *volatile *)(game + 0xcc105f8) && active(game + 0xcc6f100);
+}
+
+static BOOL (*songCustomizationActive)(void);
+typedef enum { GAMEPLAY, MENU, CUSTOMIZATION } Screen;
+static Screen lastScreen;
+
+static Screen currentScreen(int state, int substate)
+{
+    if (state == 7)
+        return CUSTOMIZATION;
+    if (state == 2 && (substate == 5 || substate == 6)) {
+        if (songCustomizationActive && songCustomizationActive())
+            return CUSTOMIZATION;
+        return substate == 5 ? MENU : GAMEPLAY;
+    }
+    if (state == 6 || state == 9 || state == 10 || state == 11)
+        return MENU;
+    return GAMEPLAY;
 }
 
 // The game uses this flag when it allocates its 3D targets. Respect the
@@ -88,24 +199,41 @@ __declspec(dllexport) void Init(void)
     if (!logPath[0])
         return;
     BYTE *image = (BYTE *)GetModuleHandleW(NULL);
-    if (limitScene && supportedBuild(image)) {
+    BOOL allNative = allSizesEqual(native);
+    BOOL allLow = allSizesEqual(low);
+    if (limitScene && !allNative && supportedBuild(image)) {
         game = image;
         // Check the reduced mode's filter initializer and the final scene
         // upscale dispatch separately. A mismatch leaves filtering alone.
         if (fingerprint(game + 0x4a117c, 17) != 0x191aedb8 ||
             fingerprint(game + 0x4a6cf9, 10) != 0x09d4ccdb)
             sceneFilter = 0;
-        else if (nativeMenus && supportsMenus(game)) {
-            gameState = (const volatile int *)(game + 0xcc61078);
+        else if (!allLow && supportsSwitching(game)) {
+            gameState = (const volatile GameState *)(game + 0xcc61078);
             setViewport = (SetViewport)(game + 0x4a2010);
+            if (supportsSelector(game))
+                songCustomizationActive = selectorActive;
         }
         requestSceneLimit(game);
     }
     startPerformanceLog(logPath);
-    debugLine(!limitScene ? "Scene limit off.\n" :
-              setViewport ? "Native menus requested. Reserving full-size targets.\n" :
-              game ? "Scene limit requested. Waiting for renderer.\n" :
-                     "Game build not recognized; scene resolution unchanged.\n");
+    if (invalidMenu)
+        debugLine("Invalid MenuResolution. Using the legacy menu setting.\n");
+    if (invalidCustomization)
+        debugLine("Invalid CustomizationResolution. Using MenuResolution.\n");
+    if (invalidGameplay)
+        debugLine("Invalid GameplayResolution. Using 1024x576.\n");
+    if (setViewport && !songCustomizationActive)
+        debugLine("Song-specific Customization detection unavailable. Using MenuResolution there.\n");
+    if (!limitScene || allNative)
+        debugLine("Scene resolution unchanged.\n");
+    else if (!game)
+        debugLine("Game build not recognized; scene resolution unchanged.\n");
+    else if (setViewport)
+        debugLine("Independent resolutions enabled. Reserving full-size targets.\n");
+    else
+        debugLine(allLow ? "Requesting 1024x576 throughout.\n" :
+                            "Viewport switching unsupported; requesting 1024x576 throughout.\n");
 }
 
 // Reapply after display settings are read, before scene targets are allocated.
@@ -124,50 +252,76 @@ __declspec(dllexport) void OnResize(IDXGISwapChain *swap)
 
 // The low-resolution preset sharpens the scene by default. Replace only that
 // preset's magnification filter; leave native-size output and other mods alone.
-static void smoothScene(BYTE *render, int w, int h, DWORD protection)
+static void smoothScene(Renderer *r)
 {
-    if (!sceneFilter || *(int *)(render + 0x1c) != 1 || *(int *)(render + 8) ||
-        w >= *(int *)(render + 0x1180) || h >= *(int *)(render + 0x1184) ||
-        (protection != PAGE_READWRITE && protection != PAGE_WRITECOPY))
+    if (!sceneFilter || r->reduced != 1 || r->supersampling ||
+        r->width[0] >= r->screenWidth || r->height[0] >= r->screenHeight)
         return;
-    InterlockedCompareExchange((LONG *)(render + 0x18e0), sceneFilter, FILTER_SHARPEN4);
+    InterlockedCompareExchange(&r->filter, sceneFilter, FILTER_SHARPEN4);
 }
 
 // Avoid reallocating GPU resources during transitions. The original scene
 // dimensions may be padded to a multiple of 16. Never exceed the allocation.
-static BOOL canSwitch(BYTE *r, DWORD protection)
+static LONG padded(LONG size)
 {
-    int width = *(int *)(r + 0x1180), height = *(int *)(r + 0x1184);
-    return (protection == PAGE_READWRITE || protection == PAGE_WRITECOPY) &&
-           width > 1024 && height > 576 && width <= 16384 && height <= 16384 &&
-           !*(int *)(r + 8) && !*(int *)(r + 0x24) &&
-           *(int *)(r + 0x20) == 1 &&
-           *(int *)(r + 0xfc0) == width && *(int *)(r + 0xfc4) == height &&
-           *(int *)(r + 0xfc8) == width && *(int *)(r + 0xfcc) == height &&
-           *(int *)(r + 0xff8) >= ((width+15) & ~15) &&
-           *(int *)(r + 0x100c) >= ((height+15) & ~15);
+    return (size + 15) & ~15;
 }
 
-static void switchScene(BYTE *r, BOOL menu)
+static BOOL canSwitch(const Renderer *r)
 {
-    LONG *mode = (LONG *)(r + 0x1c);
-    LONG *filter = (LONG *)(r + 0x18e0);
+    int width = r->screenWidth, height = r->screenHeight;
+    return width >= 960 && height >= 540 && width <= 16384 && height <= 16384 &&
+           !r->supersampling && !r->alternateMode && r->preset == 1 &&
+           r->baseWidth == width && r->baseHeight == height &&
+           r->targetWidth == width && r->targetHeight == height &&
+           r->allocatedWidth[0] >= padded(width) && r->allocatedHeight[0] >= padded(height);
+}
+
+static void switchScene(Renderer *r, Resolution size)
+{
     LONG reducedFilter = sceneFilter ? sceneFilter : FILTER_SHARPEN4;
-    LONG desired = menu ? 0 : 1;
-    LONG expected = *mode ? reducedFilter : FILTER_LINEAR;
-    if ((*mode != 0 && *mode != 1) || *filter != expected) {
-        debugLine("Viewport switching stopped: renderer settings changed externally.\n");
-        gameState = NULL;
+    LONG expected = r->reduced ? reducedFilter : FILTER_LINEAR;
+    if ((r->reduced != 0 && r->reduced != 1) || r->filter != expected || !canSwitch(r)) {
+        debugLine("Switching paused: incompatible targets or filter. Retrying on resize.\n");
+        switchingBlocked = TRUE;
         return;
     }
-    menuActive = menu;
-    if (*mode != desired) {
-        *mode = desired;
-        setViewport(r, FALSE, 1);
-        *filter = menu ? FILTER_LINEAR : reducedFilter;
+    Resolution screen = {r->screenWidth, r->screenHeight};
+    if (size.width > screen.width || size.height > screen.height) {
+        debugLine("Requested %ldx%ld exceeds the display. Using native size.\n", size.width, size.height);
+        size = native;
     }
-    debugLine("Viewport: %s, %dx%d, filter %ld.\n", menu ? "menu" : "reduced",
-              *(int *)(r + 0xfd0), *(int *)(r + 0xfe4), *filter);
+    if (sameSize(size, native))
+        size = screen;
+
+    BOOL reduced = !sameSize(size, screen);
+    BOOL custom = reduced && !sameSize(size, low);
+    Resolution viewport = {padded(size.width), padded(size.height)};
+    customViewport = custom ? viewport : native;
+    if (r->reduced == reduced && r->width[0] == viewport.width && r->height[0] == viewport.height)
+        return;
+
+    // Keep the proven 576p preset. For other sizes the engine derives the
+    // viewport from target / base, then updates all mip sizes and shader
+    // constants. Restore the full target dimensions before post-processing.
+    r->reduced = reduced && !custom;
+    if (custom) {
+        r->targetWidth = size.width;
+        r->targetHeight = size.height;
+    }
+    setViewport(r, FALSE, 1);
+    r->targetWidth = screen.width;
+    r->targetHeight = screen.height;
+    if (r->width[0] != viewport.width || r->height[0] != viewport.height) {
+        debugLine("Unexpected viewport for %ldx%ld. Restoring native resolution.\n", size.width, size.height);
+        r->reduced = 0;
+        setViewport(r, FALSE, 1);
+        r->filter = FILTER_LINEAR;
+        switchingBlocked = TRUE;
+        return;
+    }
+    r->reduced = reduced;
+    r->filter = reduced ? reducedFilter : FILTER_LINEAR;
 }
 
 // Recheck the memory range on renderer changes, resizes and menu transitions.
@@ -177,51 +331,54 @@ __declspec(dllexport) void OnFrame(IDXGISwapChain *swap)
         performanceFrame(swap);
     if (!game)
         return;
-    BYTE *render = *(BYTE **)(game + 0x1148660);
-    BOOL menu = gameState && isMenu(*gameState);
-    if (render == lastRenderer && (!gameState || menu == menuActive))
-        return;
-    if (!render) {
+    Renderer *r = *(Renderer **)(game + 0x1148660);
+    int state = gameState ? gameState->state : -1;
+    int substate = gameState ? gameState->substate : -1;
+    if (!r) {
         lastRenderer = NULL;
         return;
     }
+    Screen screen = currentScreen(state, substate);
+    if (r == lastRenderer) {
+        if (!gameState || switchingBlocked)
+            return;
+        // Song loading can reapply the engine's 576p preset within state 2:7.
+        if (state == lastState && substate == lastSubstate && screen == lastScreen &&
+            (!customViewport.width || (r->width[0] == customViewport.width &&
+                                       r->height[0] == customViewport.height)))
+            return;
+    }
     MEMORY_BASIC_INFORMATION mem;
-    if (!VirtualQuery(render, &mem, sizeof(mem)) || mem.State != MEM_COMMIT ||
-        (mem.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
-        mem.RegionSize < 0x18e4 ||
-        (ULONG_PTR)render - (ULONG_PTR)mem.BaseAddress > mem.RegionSize - 0x18e4)
+    if (!VirtualQuery(r, &mem, sizeof(mem)) || mem.State != MEM_COMMIT ||
+        (mem.Protect != PAGE_READWRITE && mem.Protect != PAGE_WRITECOPY) ||
+        mem.RegionSize < sizeof(*r) ||
+        (ULONG_PTR)r - (ULONG_PTR)mem.BaseAddress > mem.RegionSize - sizeof(*r))
         return;
-    int w = *(const int *)(render + 0xfd0), h = *(const int *)(render + 0xfe4);
-    if (w <= 0 || h <= 0)
+    if (r->width[0] <= 0 || r->height[0] <= 0)
         return;
     if (gameState && !*(void **)(game + 0x1148698))
         return; // Shader constants have not been initialized yet.
-    BOOL newRenderer = render != lastRenderer;
-    lastRenderer = render;
+    if (r != lastRenderer)
+        switchingBlocked = FALSE;
+    lastRenderer = r;
     if (gameState) {
-        if (canSwitch(render, mem.Protect)) {
-            switchScene(render, menu);
-            if (!newRenderer)
-                return;
-            w = *(int *)(render + 0xfd0);
-            h = *(int *)(render + 0xfe4);
-        } else {
-            debugLine("Native menus unavailable with these targets. Keeping the game viewport.\n");
-            gameState = NULL;
-        }
+        lastState = state;
+        lastSubstate = substate;
+        lastScreen = screen;
+        static const char *const labels[] = {"gameplay", "menu", "customization"};
+        switchScene(r, screen == CUSTOMIZATION ? customizationSize :
+                       screen == MENU ? menuSize : gameplaySize);
+        debugLine("Viewport: %s, %ldx%ld, filter %ld, state %d:%d.\n",
+                  switchingBlocked ? "unchanged" : labels[screen],
+                  r->width[0], r->height[0], r->filter, state, substate);
+    } else {
+        smoothScene(r);
+        debugLine("3D scene: %ldx%ld, screen %ldx%ld, filter %ld.\n",
+                  r->width[0], r->height[0], r->screenWidth, r->screenHeight, r->filter);
     }
-    smoothScene(render, w, h, mem.Protect);
-    debugLine("3D scene: %dx%d; screen: %dx%d; reduced mode: %d\n",
-              w, h, *(const int *)(render + 0x1180), *(const int *)(render + 0x1184),
-              *(const int *)(render + 0x1c));
-    int filter = *(const int *)(render + 0x18e0);
-    debugLine("Scene filter: %d (%s)\n", filter,
-              filter == FILTER_CONE4 ? "4-tap smoothing" :
-              filter == FILTER_CONE2 ? "2-tap smoothing" :
-              filter == FILTER_LINEAR ? "bilinear" :
-              filter == FILTER_SHARPEN4 ? "4-tap sharpening" : "other");
 }
 
+// DivaModLoader calls PreInit before the game creates its DXVK device.
 __declspec(dllexport) void PreInit(void)
 {
     static WCHAR ini[32768], config[32768];
@@ -239,7 +396,7 @@ __declspec(dllexport) void PreInit(void)
     logPerformance = GetPrivateProfileIntW(L"Debug", L"LogPerformance", 0, ini);
     limitScene = GetPrivateProfileIntW(L"Graphics", L"LimitSceneResolution", 0, ini);
     if (limitScene) {
-        nativeMenus = GetPrivateProfileIntW(L"Graphics", L"NativeMenus", 0, ini);
+        readResolutions(ini);
         UINT filter = GetPrivateProfileIntW(L"Graphics", L"SceneFilter", 0, ini);
         if (filter == FILTER_LINEAR || filter == FILTER_CONE4 || filter == FILTER_CONE2)
             sceneFilter = filter;

@@ -1,58 +1,67 @@
 # DivaFrame
 
-A [DivaModLoader](https://github.com/blueskythlikesclouds/DivaModLoader) plugin for **Hatsune Miku: Project DIVA Mega Mix+**. It uses the game's built-in 1024×576 mode for 3D scenes while keeping the selected display resolution for the interface. The default preset uses two-tap smoothing and a small DXVK texture bias.
-
-**[Download the latest release](https://github.com/RuriChoco/DivaFrame/releases/latest)**
+DivaFrame lets you set separate 3D resolutions for menus, character customization and gameplay in *Hatsune Miku: Project DIVA Mega Mix+*. The interface keeps the selected display resolution. You can also enable an FPS overlay or record frame times.
 
 ## Install
 
-1. Close the game and mod manager. Install DivaModLoader if needed.
-2. Download `DivaFrame-vX.Y.Z.zip` from Releases. Extract the `DivaFrame` folder into the game's `mods` directory. Check that `mods/DivaFrame/config.toml` sits beside `DivaFrame.dll`.
-3. Enable DivaFrame in your mod manager. If you used the earlier Radeon610M build, remove that copy from `mods` first. Keep any logs you want to save.
-4. Launch the game and check `mods/DivaFrame/DivaFrame.log` for the detected scene size and filter.
+1. Close the game and mod manager. Install [DivaModLoader](https://github.com/blueskythlikesclouds/DivaModLoader) if needed.
+2. Download the mod ZIP from [Releases](https://github.com/RuriChoco/DivaFrame/releases/latest). Extract it so `mods/DivaFrame/` contains `config.toml`, `DivaFrame.ini`, and `DivaFrame.dll`.
+3. Remove any older `Radeon610M` copy from `mods`, then enable DivaFrame. PotatoMM is optional.
+4. Launch the game. Check `mods/DivaFrame/DivaFrame.log` for the scene size and filter.
 
-DivaFrame works independently of PotatoMM. Avoid running two mods that change the same resolution or filter settings. To uninstall, close the game and remove the `DivaFrame` folder. The plugin makes no permanent changes to the game executable.
+Tested on Linux with Proton, DXVK, DivaModLoader 0.0.16 and a Radeon 610M. DivaFrame skips scene changes on unrecognized game builds. The DXVK texture settings and diagnostics work independently.
 
-## Settings
+## 3D resolution
 
-Edit `DivaFrame.ini` and restart the game. Each setting accepts `0` to leave the corresponding override or diagnostic off.
+Edit `mods/DivaFrame/DivaFrame.ini` and restart the game. Leave `LimitSceneResolution=1` under `[Graphics]`. For example, to use 720p menus, full-resolution character previews and 576p gameplay:
 
-| Section | Key | Default | Effect |
-| --- | --- | ---: | --- |
-| Graphics | `LimitSceneResolution` | `1` | Request the reduced 3D preset. The engine can skip it, for example with supersampling active. |
-| Graphics | `NativeMenus` | `0` | Experimental. Set to `1` with the scene limit on for full-resolution menu and Customization previews and a reduced gameplay viewport. |
-| Graphics | `SceneFilter` | `5` | Reduced mode only: `1` bilinear, `5` light smoothing, `4` stronger smoothing, `0` engine default. |
-| Graphics | `DisableAnisotropy` | `1` | Disable anisotropic filtering in DXVK. Try `0` for more detail on angled surfaces. |
-| Graphics | `MipBiasQuarters` | `1` | DXVK mip bias in steps of +0.25, from `0` to `4`. Affects all mipmapped textures. |
-| Graphics | `ShowStats` | `0` | Show FPS and average frame time in the upper left. Game capture can record this overlay. |
-| Debug | `LogPerformance` | `0` | Write per-second timing and hardware samples to the log and a timestamped CSV under `logs/`. |
+```ini
+[Resolution]
+MenuResolution=1280x720
+CustomizationResolution=native
+GameplayResolution=1024x576
+```
 
-Lower scene resolution can leave visible stair-steps on distant outlines. The mip bias can reduce texture shimmer but may soften detail. Try `MipBiasQuarters=0` if textures look blurry. No global MSAA override is applied.
+- `MenuResolution` covers the main menu and song list.
+- `CustomizationResolution` (v1.6.1+) covers standalone and song-specific Customization. If omitted or invalid, it follows `MenuResolution`.
+- `GameplayResolution` covers songs and loading.
 
-### Sharper module previews
+Each accepts `native` (the current display size) or a 16:9 size from `960x540` up to the display size. An oversized request uses the display size. The engine rounds dimensions up to multiples of 16, so 1920×1080 can appear as `1920x1088` in `DivaFrame.log`.
 
-Set `NativeMenus=1` and restart. This reserves full-size render targets at startup and switches the active 3D viewport on menu transitions. Full-size targets use more graphics memory even during songs. Test a demanding song before keeping this option. Set it back to `0` if performance drops or the image looks wrong.
+To check switching, open Customization from the song list and return. Look for `Viewport: menu` → `Viewport: customization` → `Viewport: menu` in the log. All three can show `state 2:5`. If the game build lacks a recognized customization task, the song-specific preview uses the menu resolution.
 
-Check `DivaFrame.log` for `Viewport: menu` and `Viewport: reduced` entries. The engine can pad the internal height to a multiple of 16, so a 1080p display may report 1088. Switching is limited to a recognized renderer layout with compatible targets. Supersampling or a competing renderer mod can prevent it.
+Switching reserves full-size buffers throughout the session. Set all three values to `1024x576` for lower graphics memory use or `native` to leave the scene size alone.
 
-## Compatibility and diagnostics
+Older INIs still work. Missing or invalid menu and gameplay settings default to 1024×576, except `NativeMenus=1` in `[Graphics]` supplies a native menu fallback.
 
-- Developed on Linux with Proton, DXVK, DivaModLoader 0.0.16 and an AMD Radeon 610M. The renderer checks the 64-bit game build and key instructions at startup. On an unrecognized build it skips scene changes. DXVK overrides and diagnostics are independent of this check.
-- The two texture options require DXVK. The overlay needs a compatible, single-sample D3D11 back buffer. The plugin leaves the system's power profile and capture settings alone.
-- With both diagnostics off, DivaFrame skips frame timing, HUD drawing and hardware sampling. A short startup log is still written. With logging enabled, the CSV measures intervals between pre-Present callbacks, including menus, loading and pauses. Each row has its own percentiles and overlapping slow-frame counts. For an average across rows, divide total frames by total window duration.
-- Hardware sampling runs on a worker thread. GPU sensors currently target AMD PCI ID `1002:1506` via Linux sysfs. CPU and memory pressure readings use procfs through Wine's `Z:` mapping. Game CPU usage of 100% corresponds to one logical CPU. Missing readings are `-1` or `unknown`. Logs stay local.
-- The optional [GameMode wrapper](tools/with-gamemode.sh) is separate from the mod ZIP. On Linux, prefix your game command with `sh /path/to/with-gamemode.sh` to request GameMode. Set `DIVA_GAMEMODE=0` to skip the request. It tries `gamemoderun` first, then the host's 64-bit client libraries inside Steam Runtime. Some 32-bit helpers may warn about the library architecture.
+## Graphics settings
+
+`0` disables each override.
+
+| `[Graphics]` | Default | Effect |
+| --- | ---: | --- |
+| `LimitSceneResolution` | `1` | Enable the resolution settings. Supersampling can prevent switching. |
+| `SceneFilter` | `5` | Upscaling: `1` bilinear, `5` two-tap smoothing, `4` four-tap smoothing. |
+| `DisableAnisotropy` | `1` | Disable anisotropic filtering in DXVK. Try `0` for more detail on angled surfaces. |
+| `MipBiasQuarters` | `1` | DXVK mip bias: `0`–`4` in steps of +0.25. Try `0` if textures look soft. |
+| `ShowStats` | `0` | Show FPS and average frame time on compatible single-sample D3D11 back buffers. Visible in recordings. |
+
+## Diagnostics
+
+`[Debug] LogPerformance=1` writes roughly one row per second to `logs/*.csv` and `DivaFrame.log`. By default only startup and viewport changes are logged.
+
+- Timing covers pre-Present callbacks, including loading and pauses. Divide total frames by total `window_s` for average FPS. Percentiles apply to each row; slow-frame counts overlap.
+- Game CPU usage of 100% means one logical CPU. Linux sensors require Wine's `Z:` mapping. GPU readings target PCI ID `1002:1506`. Missing readings appear as `-1` or `unknown`.
+- Optional Linux [GameMode wrapper](tools/with-gamemode.sh): prefix the game command with `sh /path/to/with-gamemode.sh`. Set `DIVA_GAMEMODE=0` to skip it. The wrapper ships separately from the ZIP.
 
 ## Build and test
 
-On Linux, install GNU Make, the MinGW-w64 x86-64 C compiler and `zip`. The headless tests also require Wine. No game files are needed.
+On Linux, install GNU Make, MinGW-w64 (x86-64), `zip`, and Wine for tests. No game files are required.
 
 ```sh
 make          # build/DivaFrame.dll
-make test     # preset, renderer guards, timing and CSV checks
+make test     # headless checks with simulated renderer transitions
 make package  # dist/DivaFrame-vX.Y.Z.zip
 ```
 
-Override `MINGW` or `WINE` with the path to your compiler or Wine executable if needed. `make clean` removes `build/` and `dist/`.
-
-This is an unofficial mod. Game files and third-party plugins are not included.
+Set `MINGW` or `WINE` to override the compiler or Wine executable. `make clean` removes `build/` and `dist/`.

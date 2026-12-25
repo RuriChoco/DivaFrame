@@ -13,76 +13,218 @@ static BOOL testClock(LARGE_INTEGER *value)
 #define QueryPerformanceCounter testClock
 #include "../src/DivaFrame.c"
 
+static void checkExports(void)
+{
+    HMODULE dll = LoadLibraryW(L".\\build\\DivaFrame.dll");
+    assert(dll);
+    const char *callbacks[] = {"PreInit", "Init", "D3DInit", "OnFrame", "OnResize"};
+    for (size_t i = 0; i < ARRAYSIZE(callbacks); ++i)
+        assert(GetProcAddress(dll, callbacks[i]));
+    FreeLibrary(dll);
+}
+
 static void checkRenderer(void)
 {
-    static LONG renderer[0x1900 / sizeof(LONG)];
-    LONG *filter = &renderer[0x18e0/4];
-    renderer[0x1c/4] = 1;
-    renderer[0x1180/4] = 1920;
-    renderer[0x1184/4] = 1080;
-    *filter = FILTER_SHARPEN4;
-    smoothScene((BYTE *)renderer, 1024, 576, PAGE_READONLY);
-    smoothScene((BYTE *)renderer, 1920, 1080, PAGE_READWRITE);
-    assert(*filter == FILTER_SHARPEN4);
-    smoothScene((BYTE *)renderer, 1024, 576, PAGE_READWRITE);
-    assert(*filter == FILTER_CONE2);
-    *filter = FILTER_LINEAR;
-    smoothScene((BYTE *)renderer, 1024, 576, PAGE_READWRITE);
-    assert(*filter == FILTER_LINEAR);
+    Renderer r = {.reduced = 1, .screenWidth = 1920, .screenHeight = 1080,
+                  .width = {1920}, .height = {1080}, .filter = FILTER_SHARPEN4};
+    smoothScene(&r);
+    assert(r.filter == FILTER_SHARPEN4);
+    r.width[0] = 1024;
+    r.height[0] = 576;
+    smoothScene(&r);
+    assert(r.filter == FILTER_CONE2);
+    r.filter = FILTER_LINEAR;
+    smoothScene(&r);
+    assert(r.filter == FILTER_LINEAR);
 }
 
 static unsigned switches;
-static void fakeViewport(BYTE *r, BYTE allocate, int preset)
+static void fakeViewport(Renderer *r, BYTE allocate, int preset)
 {
     assert(!allocate && preset == 1);
-    BOOL reduced = *(int *)(r + 0x1c);
-    *(int *)(r + 0xfd0) = reduced ? 1024 : 1920;
-    *(int *)(r + 0xfe4) = reduced ? 576 : 1088;
+    r->width[0] = r->reduced ? 1024 : (r->targetWidth + 15) & ~15;
+    r->height[0] = r->reduced ? 576 : (r->targetHeight + 15) & ~15;
+    assert(r->width[0] <= r->allocatedWidth[0] && r->height[0] <= r->allocatedHeight[0]);
     ++switches;
+}
+
+static void checkSettings(void)
+{
+    Resolution size;
+    assert(parseSize(L"Native", &size) && sameSize(size, native));
+    assert(parseSize(L"1280X720", &size) && size.width == 1280 && size.height == 720);
+    assert(!parseSize(L"1280", &size));
+    assert(!parseSize(L"0x0", &size));
+    assert(!parseSize(L"1280x720p", &size));
+    assert(!parseSize(L"1920x720", &size));
+    assert(!parseSize(L"99999999999999999x900", &size));
+
+    const WCHAR *path = L".\\build\\tests\\resolution-test.ini";
+    DeleteFileW(path);
+    assert(WritePrivateProfileStringW(L"Graphics", L"NativeMenus", L"0", path));
+    readResolutions(path);
+    assert(sameSize(menuSize, low) && sameSize(gameplaySize, low));
+    assert(allSizesEqual(low));
+    assert(WritePrivateProfileStringW(L"Graphics", L"NativeMenus", L"1", path));
+    readResolutions(path);
+    assert(sameSize(menuSize, native) && sameSize(gameplaySize, low));
+    assert(sameSize(customizationSize, native));
+    assert(WritePrivateProfileStringW(L"Resolution", L"MenuResolution", L"1600x900", path));
+    assert(WritePrivateProfileStringW(L"Resolution", L"GameplayResolution", L"bad", path));
+    readResolutions(path);
+    assert(!invalidMenu && invalidGameplay && menuSize.width == 1600 && sameSize(gameplaySize, low));
+    assert(sameSize(customizationSize, menuSize) && !invalidCustomization);
+    assert(WritePrivateProfileStringW(L"Resolution", L"CustomizationResolution", L"broken", path));
+    readResolutions(path);
+    assert(invalidCustomization && sameSize(customizationSize, menuSize));
+    assert(WritePrivateProfileStringW(L"Resolution", L"CustomizationResolution", L"1920x1080", path));
+    assert(WritePrivateProfileStringW(L"Resolution", L"GameplayResolution", L"1280x720", path));
+    readResolutions(path);
+    assert(!invalidGameplay && gameplaySize.height == 720);
+    assert(!invalidCustomization && customizationSize.width == 1920 && customizationSize.height == 1080);
+    assert(menuSize.width == 1600);
+    assert(DeleteFileW(path));
+}
+
+static BOOL previewVisible;
+static BOOL fakeSelector(void)
+{
+    assert(gameState->state == 2 && (gameState->substate == 5 || gameState->substate == 6));
+    return previewVisible;
+}
+
+static void checkCustomization(Renderer *r, GameState *state)
+{
+    menuSize = (Resolution){1280, 720};
+    customizationSize = (Resolution){1920, 1080};
+    gameplaySize = low;
+    *state = (GameState){.state = 2, .substate = 5};
+    songCustomizationActive = fakeSelector;
+    OnFrame(NULL);
+    assert(lastScreen == MENU && r->height[0] == 720);
+    unsigned before = switches;
+    previewVisible = TRUE;
+    OnFrame(NULL);
+    OnFrame(NULL);
+    assert(lastScreen == CUSTOMIZATION && r->height[0] == 1088 && switches == before + 1);
+    previewVisible = FALSE;
+    OnFrame(NULL);
+    assert(lastScreen == MENU && r->height[0] == 720);
+    previewVisible = TRUE;
+    state->substate = 7;
+    OnFrame(NULL);
+    assert(lastScreen == GAMEPLAY && r->height[0] == 576);
+    *state = (GameState){.state = 7, .substate = 36};
+    OnFrame(NULL);
+    assert(lastScreen == CUSTOMIZATION && r->height[0] == 1088);
+    songCustomizationActive = NULL;
+    *state = (GameState){.state = 2, .substate = 5};
+    OnFrame(NULL);
+    assert(lastScreen == MENU && r->height[0] == 720);
+    menuSize = gameplaySize = low;
+    assert(!allSizesEqual(low));
+    menuSize = gameplaySize = native;
+    customizationSize = low;
+    assert(!allSizesEqual(native));
+    customizationSize = native;
+    assert(allSizesEqual(native));
 }
 
 static void checkMenus(void)
 {
-    static int r[0x1900/4];
-    int state = 2;
+    Renderer r = {
+        .preset = 1, .filter = FILTER_LINEAR,
+        .screenWidth = 1920, .screenHeight = 1080,
+        .baseWidth = 1920, .baseHeight = 1080,
+        .targetWidth = 1920, .targetHeight = 1080,
+        .width = {1920}, .height = {1088},
+        .allocatedWidth = {1920}, .allocatedHeight = {1088}
+    };
+    GameState state = {.state = 2, .substate = 7};
     game = calloc(1, 0x14aba00);
     assert(game);
-    *(void **)(game + 0x1148660) = r;
+    *(Renderer **)(game + 0x1148660) = &r;
     gameState = &state;
     setViewport = fakeViewport;
     requestSceneLimit(game);
     assert(!game[0x14ab97c]); // Full-size allocation requested at startup.
-    r[0x20/4] = 1;
-    r[0x1180/4] = r[0xfc0/4] = r[0xfc8/4] = 1920;
-    r[0x1184/4] = r[0xfc4/4] = r[0xfcc/4] = 1080;
-    r[0xfd0/4] = r[0xff8/4] = 1920;
-    r[0xfe4/4] = r[0x100c/4] = 1088;
-    r[0x18e0/4] = FILTER_LINEAR;
-    assert(!canSwitch((BYTE *)r, PAGE_READONLY));
     OnFrame(NULL);
     assert(!switches);
-    *(void **)(game + 0x1148698) = r;
+    *(void **)(game + 0x1148698) = &r;
     OnFrame(NULL);
     OnFrame(NULL);
-    assert(switches == 1 && r[0xfd0/4] == 1024 && r[0x18e0/4] == FILTER_CONE2);
-    state = 7;
+    assert(switches == 1 && r.width[0] == 1024 && r.filter == FILTER_CONE2);
+    state.substate = 5; // Song selection and its Customization screen.
     OnFrame(NULL);
+    assert(switches == 2 && r.width[0] == 1920 && r.filter == FILTER_LINEAR);
+    state.substate = 7;
+    OnFrame(NULL);
+    assert(switches == 3 && r.height[0] == 576 && r.filter == FILTER_CONE2);
+    state = (GameState){.state = 7, .substate = 36};
     OnResize(NULL);
     OnFrame(NULL);
-    assert(switches == 2 && r[0xfd0/4] == 1920 && r[0x18e0/4] == FILTER_LINEAR);
-    state = 2;
+    assert(switches == 4 && r.width[0] == 1920 && r.filter == FILTER_LINEAR);
+    state = (GameState){.state = 2, .substate = 7};
     OnFrame(NULL);
-    assert(switches == 3 && r[0xfe4/4] == 576 && r[0x18e0/4] == FILTER_CONE2);
-    r[0xff8/4] = 1024;
-    state = 7;
+    assert(switches == 5 && r.height[0] == 576);
+    r.allocatedWidth[0] = 1024;
+    state.substate = 5;
     OnFrame(NULL);
-    assert(switches == 3 && !gameState);
-    gameState = &state;
-    r[0x18e0/4] = FILTER_CONE4;
-    switchScene((BYTE *)r, TRUE);
-    assert(!gameState && switches == 3 && r[0x18e0/4] == FILTER_CONE4);
+    assert(switches == 5 && switchingBlocked);
+    r.allocatedWidth[0] = 1920;
+    OnResize(NULL);
+    OnFrame(NULL);
+    assert(switches == 6 && r.width[0] == 1920 && !switchingBlocked);
+    state.substate = 7;
+    OnFrame(NULL);
+    r.filter = FILTER_SHARPEN4;
+    OnResize(NULL);
+    OnFrame(NULL);
+    assert(switches == 7 && switchingBlocked && r.filter == FILTER_SHARPEN4);
+    Renderer *readOnly = VirtualAlloc(NULL, sizeof(r), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert(readOnly);
+    *readOnly = r;
+    readOnly->filter = FILTER_CONE2;
+    DWORD previous;
+    assert(VirtualProtect(readOnly, sizeof(r), PAGE_READONLY, &previous));
+    *(Renderer **)(game + 0x1148660) = readOnly;
+    state.substate = 5;
+    OnFrame(NULL);
+    assert(switches == 7 && lastRenderer != readOnly);
+    VirtualFree(readOnly, 0, MEM_RELEASE);
+
+    checkSettings();
+    *(Renderer **)(game + 0x1148660) = &r;
+    r.filter = FILTER_CONE2;
+    OnResize(NULL);
+    OnFrame(NULL);
+    assert(switches == 8 && r.width[0] == 1600 && r.height[0] == 912);
+    assert(r.targetWidth == 1920 && r.targetHeight == 1080 && r.filter == FILTER_CONE2);
+    state.substate = 7;
+    OnFrame(NULL);
+    OnFrame(NULL);
+    assert(switches == 9 && r.width[0] == 1280 && r.height[0] == 720);
+    r.width[0] = 1024;
+    r.height[0] = 576;
+    OnFrame(NULL);
+    assert(switches == 10 && r.width[0] == 1280 && r.height[0] == 720);
+    menuSize = (Resolution){3840, 2160};
+    state.substate = 5;
+    OnFrame(NULL);
+    assert(switches == 11 && !r.reduced && r.width[0] == 1920 && r.filter == FILTER_LINEAR);
+    menuSize = low;
+    gameplaySize = native;
+    OnResize(NULL);
+    OnFrame(NULL);
+    assert(switches == 12 && r.reduced && r.width[0] == 1024);
+    state.substate = 7;
+    OnFrame(NULL);
+    assert(switches == 13 && !r.reduced && r.width[0] == 1920 && r.filter == FILTER_LINEAR);
+    checkCustomization(&r, &state);
     free(game);
-    game = lastRenderer = NULL;
+    game = NULL;
+    gameState = NULL;
+    lastRenderer = NULL;
     setViewport = NULL;
 }
 
@@ -132,10 +274,13 @@ static void checkTiming(void)
 
 int main(void)
 {
+    checkExports();
     SetEnvironmentVariableW(L"DXVK_CONFIG", L"dxvk.hud = 0");
     PreInit();
     Init();
-    assert(!game && limitScene && sceneFilter == FILTER_CONE2);
+    assert(!game && limitScene && sameSize(menuSize, native) && sameSize(gameplaySize, low));
+    assert(sameSize(customizationSize, native) && !invalidCustomization);
+    assert(sceneFilter == FILTER_CONE2);
     assert(!logPerformance && !showStats && !csv);
     OnFrame(NULL);
     assert(!lastFrame.QuadPart);
@@ -149,6 +294,6 @@ int main(void)
     checkRenderer();
     checkMenus();
     checkTiming();
-    puts("PASS: startup, settings, renderer guards, menu transitions, timing, slow frames, CSV and HUD-only mode.");
+    puts("PASS: DLL, INI, renderer guards, independent resolutions, timing, CSV and HUD-only mode.");
     return 0;
 }
