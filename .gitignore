@@ -1,0 +1,32 @@
+# Local builds and release archives
+/build/
+/dist/
+*.o
+*.obj
+*.dll
+*.exe
+*.pdb
+*.zip
+*.so
+
+# Game installations, Wine prefixes and local telemetry
+/game/
+/prefix/
+/pfx/
+logs/
+*.log
+*.csv
+*.cpk
+*.farc
+*.ini
+!mod/DivaFrame.ini
+
+# Local tool settings
+.env
+.env.*
+.vscode/
+.idea/
+*.swp
+*~
+__pycache__/
+.DS_Store

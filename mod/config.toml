@@ -1,0 +1,8 @@
+enabled = true
+name = "DivaFrame"
+description = "Scale 3D scenes, tune texture filtering, and optionally monitor frame times in Project DIVA Mega Mix+."
+version = "1.5.0"
+date = "26.12.2026"
+author = "RuriChoco"
+dll = ["DivaFrame.dll"]
+include = ["."]
